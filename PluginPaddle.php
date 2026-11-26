@@ -197,8 +197,11 @@ class PluginPaddle extends GatewayPlugin
 
         $txData = json_decode($txResponse, true);
         $lineItemId = $txData['data']['details']['line_items'][0]['id'] ?? '';
-        $originalTotal = round(($txData['data']['details']['totals']['total'] ?? 0) / 100, 2);
-        $isPartial = ($requestedAmount > 0 && $requestedAmount < $originalTotal);
+        // ClientExec refund amounts exclude the tax Paddle charges on top, so
+        // compare against the ex-tax subtotal. A full invoice refund then maps
+        // to a full Paddle refund (grand total, including the tax).
+        $originalSubtotal = round(($txData['data']['details']['totals']['subtotal'] ?? 0) / 100, 2);
+        $isPartial = ($requestedAmount > 0 && $requestedAmount < $originalSubtotal);
 
         $payload = [
             'action'         => 'refund',
@@ -208,7 +211,10 @@ class PluginPaddle extends GatewayPlugin
         ];
 
         if ($isPartial) {
-            $payload['items'] = [['item_id' => $lineItemId, 'amount' => (string)round($requestedAmount * 100)]];
+            // ClientExec amounts are ex-tax; tell Paddle so it adds the
+            // proportional tax back and the refund matches what was paid.
+            $payload['tax_mode'] = 'external';
+            $payload['items']    = [['item_id' => $lineItemId, 'amount' => (string)round($requestedAmount * 100)]];
         }
 
         $ch = curl_init("$apiUrl/adjustments");

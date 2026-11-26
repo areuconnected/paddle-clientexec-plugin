@@ -69,7 +69,6 @@ class PluginPaddleCallback extends PluginCallback
         if ($eventType === 'transaction.completed' || $eventType === 'transaction.paid') {
             $invoiceId     = (int)($innerData['custom_data']['invoice_id'] ?? 0);
             $transactionId = $innerData['id'] ?? '';
-            $amount        = number_format(($innerData['details']['totals']['total'] ?? 0) / 100, 2, '.', '');
 
             if ($invoiceId === 0) return;
 
@@ -77,12 +76,40 @@ class PluginPaddleCallback extends PluginCallback
                 $invoice = new Invoice($invoiceId);
                 $user    = new User($invoice->getUserID());
 
+                // Paddle calculates tax on top of the invoice amount we sent
+                // it. Booking the tax-inclusive total made ClientExec treat the
+                // tax portion as an overpayment and credit it back to the
+                // client's balance, so only book what belongs to the invoice.
+                $totals        = $innerData['details']['totals'] ?? [];
+                $totalCents    = (int)($totals['total'] ?? 0);
+                $taxCents      = (int)($totals['tax'] ?? 0);
+                $subtotalCents = (int)($totals['subtotal'] ?? $totalCents);
+                $discountCents = (int)($totals['discount'] ?? 0);
+
+                // Tax-exclusive prices (default): tax sits on top of the
+                // total, so the invoice amount is total minus tax.
+                // Tax-inclusive prices: tax is already inside the total.
+                $amountCents = ($totalCents - $taxCents >= $subtotalCents - $discountCents)
+                    ? $totalCents - $taxCents
+                    : $totalCents;
+
+                // Never book more than the invoice total, so Paddle-side tax
+                // can never create a credit balance on the client account.
+                $invoiceCents = (int)round(((float)$invoice->getPrice()) * 100);
+                if ($invoiceCents > 0 && $amountCents > $invoiceCents) {
+                    $amountCents = $invoiceCents;
+                }
+
+                $amount = number_format($amountCents / 100, 2, '.', '');
+
                 $cPlugin = new Plugin($invoiceId, 'paddle', $user);
                 $cPlugin->m_TransactionID = $transactionId;
                 $cPlugin->m_Action        = 'charge';
 
                 $cPlugin->PaymentAccepted($amount, "Paddle TXN: $transactionId", $transactionId);
-                CE_Lib::log(4, "Paddle Processing: Applied $amount to Invoice $invoiceId");
+                CE_Lib::log(4, "Paddle Processing: Applied $amount to Invoice $invoiceId (Paddle charged "
+                    . number_format($totalCents / 100, 2, '.', '') . " incl. "
+                    . number_format($taxCents / 100, 2, '.', '') . " tax)");
             } catch (Throwable $e) {
                 CE_Lib::log(1, "Paddle Callback Error: " . $e->getMessage());
             }
@@ -93,9 +120,12 @@ class PluginPaddleCallback extends PluginCallback
             $status        = $innerData['status'] ?? '';
             $adjId         = $innerData['id'] ?? ''; // The Adjustment ID (adj_...)
             $transactionId = $innerData['transaction_id'] ?? '';
-            $refundAmount  = round(($innerData['totals']['total'] ?? 0) / 100, 2);
+            // Adjustment subtotal excludes tax, matching how payments are
+            // booked against the invoice (invoices don't include Paddle tax).
+            $refundAmount  = round(($innerData['totals']['subtotal'] ?? ($innerData['totals']['total'] ?? 0)) / 100, 2);
 
-            if (in_array($status, ['approved', 'completed']) && $transactionId) {
+            // $refundAmount <= 0 covers tax-only adjustments: no ClientExec impact
+            if (in_array($status, ['approved', 'completed']) && $transactionId && $refundAmount > 0) {
                 $cPlugin = new Plugin();
                 if ($cPlugin->retrieveInvoiceForTransaction($transactionId)) {
                     $invoiceId = $cPlugin->m_ID;
